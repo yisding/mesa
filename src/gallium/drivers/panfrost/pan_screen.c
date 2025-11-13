@@ -833,7 +833,7 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
 
    caps->max_vertex_element_src_offset = 0xffff;
 
-   caps->texture_transfer_modes = 0;
+   caps->texture_transfer_modes = PIPE_TEXTURE_TRANSFER_BLIT;
 
    caps->endianness = PIPE_ENDIAN_NATIVE;
 
