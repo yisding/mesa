@@ -826,7 +826,14 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
 
    caps->max_vertex_element_src_offset = 0xffff;
 
-   caps->texture_transfer_modes = 0;
+   /* Blit-based transfers need the bit-exact gl_FragCoord TXF path in
+    * u_blitter (see panfrost_create_context): the varying interpolator's
+    * ~2^-10 relative error shifts wide unscaled blits by whole texels.
+    * gl_FragCoord is only known exact on Bifrost+, so keep blit transfers
+    * off on Midgard.
+    */
+   caps->texture_transfer_modes =
+      dev->arch >= 6 ? PIPE_TEXTURE_TRANSFER_BLIT : 0;
 
    caps->endianness = PIPE_ENDIAN_NATIVE;
 
