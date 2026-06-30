@@ -14,6 +14,18 @@ lower_tex(nir_builder *b, nir_tex_instr *tex)
    b->cursor = nir_before_instr(&tex->instr);
 
    nir_def *tex_offset = nir_steal_tex_src(tex, nir_tex_src_texture_offset);
+
+   if (tex->op == nir_texop_query_levels) {
+      nir_def *res_handle =
+         tex_offset != NULL ?
+            nir_ior_imm(b, tex_offset, pan_res_handle(PAN_TABLE_TEXTURE, 0)) :
+            nir_imm_int(b, pan_res_handle(PAN_TABLE_TEXTURE,
+                                           tex->texture_index));
+
+      nir_def_replace(&tex->def, nir_load_texture_levels_pan(b, res_handle));
+      return true;
+   }
+
    nir_def *sampler_offset = nir_steal_tex_src(tex, nir_tex_src_sampler_offset);
 
    if (tex_offset != NULL) {

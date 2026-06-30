@@ -1720,6 +1720,10 @@ intrinsic("load_texel_buf_index_address_pan", [1, 1], dest_comp=3, flags=[CAN_EL
 # src[] = { resource_handle }
 intrinsic("load_texel_buf_conv_pan", [1], dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER], bit_sizes=[32])
 
+# Load the number of levels from a texture descriptor.
+# src[] = { resource_handle }
+intrinsic("load_texture_levels_pan", [1], dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER], bit_sizes=[32])
+
 # Load input attachment target
 # src[] = { input_attachment_index }
 # valid targets are:

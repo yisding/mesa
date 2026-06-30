@@ -1695,6 +1695,39 @@ va_emit_load_texel_buf_conversion_desc(bi_builder *b, bi_index dst,
 }
 
 static void
+va_emit_load_texture_levels(bi_builder *b, bi_index dst,
+                            nir_intrinsic_instr *instr)
+{
+   assert(b->shader->arch >= 9);
+
+   bi_index table_address, word2_offset;
+   if (nir_src_is_const(instr->src[0])) {
+      unsigned res_handle = nir_src_as_uint(instr->src[0]);
+      unsigned tex_res_table = pan_res_handle_get_table(res_handle);
+      unsigned tex_res_index = pan_res_handle_get_index(res_handle);
+      table_address = bi_imm_u32(pan_res_handle(62, tex_res_table));
+      word2_offset = bi_imm_u32(32 * tex_res_index + 8);
+   } else {
+      bi_index res_handle = bi_src_index(&instr->src[0]);
+      bi_index tex_res_table = bi_rshift_and_i32(
+         b, res_handle, bi_imm_u32(BITFIELD_MASK(8)), bi_imm_u8(24), false);
+      bi_index tex_res_index = bi_lshift_and_i32(
+         b, res_handle, bi_imm_u32(BITFIELD_MASK(24)), bi_imm_u8(0));
+      table_address = bi_iadd_imm_i32(b, tex_res_table, pan_res_handle(62, 0));
+      bi_index tex_desc_offset =
+         bi_imul_i32(b, tex_res_index, bi_imm_u32(32));
+      word2_offset = bi_iadd_imm_i32(b, tex_desc_offset, 8);
+   }
+
+   bi_index word2 = bi_temp(b->shader);
+   bi_ld_pka_i32_to(b, word2, word2_offset, table_address);
+
+   bi_index lod_count = bi_rshift_and_i32(
+      b, word2, bi_imm_u32(BITFIELD_MASK(5)), bi_imm_u8(16), false);
+   bi_iadd_imm_i32_to(b, dst, lod_count, 1);
+}
+
+static void
 bi_emit_load_texel_buf_index_address(bi_builder *b, bi_index dst,
                                      nir_intrinsic_instr *instr)
 {
@@ -2272,6 +2305,12 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
       assert(b->shader->arch >= 9 &&
              "conv desc is loaded with the texel_buf_addr on Bifrost");
       va_emit_load_texel_buf_conversion_desc(b, dst, instr);
+      break;
+
+   case nir_intrinsic_load_texture_levels_pan:
+      assert(b->shader->arch >= 9 &&
+             "texture levels are only lowered to descriptor loads on Valhall");
+      va_emit_load_texture_levels(b, dst, instr);
       break;
 
    case nir_intrinsic_load_texel_buf_index_address_pan:
