@@ -7,6 +7,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "compiler/glsl_types.h"
 #include "draw/draw_context.h"
 #include "pipe/p_defines.h"
 #include "pipe/p_screen.h"
@@ -953,6 +954,7 @@ panfrost_destroy_screen(struct pipe_screen *pscreen)
    panfrost_close_device(dev);
 
    disk_cache_destroy(screen->disk_cache);
+   glsl_type_singleton_decref();
    ralloc_free(pscreen);
 }
 
@@ -1040,6 +1042,12 @@ panfrost_create_screen(int fd, const struct pipe_screen_config *config,
       ralloc_free(screen);
       return NULL;
    }
+
+   /* Take a reference on the glsl types for shader compilation; every
+    * failure path below goes through panfrost_destroy_screen, which drops
+    * it.
+    */
+   glsl_type_singleton_init_or_ref();
 
    if (dev->debug & PAN_DBG_NO_AFBC)
       dev->has_afbc = false;
