@@ -1090,6 +1090,241 @@ cleanup:
 }
 
 /**
+ * Test that an unscaled format-changing blit fetches exact texels even at
+ * large coordinates, in regular, flipped, array and 3D variants.
+ *
+ * u_blitter implements such blits as a TXF fragment shader whose texel
+ * address is, by default, truncated from an interpolated varying, which
+ * requires bit-exact varying interpolation. Hardware with a lossy
+ * interpolator (e.g. Mali, ~2^-10 relative error) fetches neighboring
+ * texels for x > ~1000 unless the driver sets
+ * blitter_context::use_txf_fragcoord. The flipped pass exercises the
+ * negative-scale coordinate mapping of that path, where a missing
+ * half-texel bias shifts every fetch by one texel instead of being
+ * hidden by truncation; the array and 3D passes exercise its layer/slice
+ * handling.
+ *
+ * The width must not be a power of two: the plane-equation reciprocal in
+ * such interpolators is exact for power-of-two extents, so an 8192-wide
+ * blit cannot fail even on affected hardware (observed on Mali-G610).
+ */
+
+#define WIDE_BLIT_WIDTH  16307
+#define WIDE_BLIT_HEIGHT 4
+#define WIDE_BLIT_DEPTH  2
+
+static struct pipe_resource *
+wide_blit_create_tex(struct pipe_screen *screen,
+                     enum pipe_texture_target target,
+                     enum pipe_format format, unsigned depth, unsigned bind)
+{
+   struct pipe_resource templ = {0};
+
+   templ.target = target;
+   templ.width0 = WIDE_BLIT_WIDTH;
+   templ.height0 = WIDE_BLIT_HEIGHT;
+   templ.depth0 = target == PIPE_TEXTURE_3D ? depth : 1;
+   templ.array_size = target == PIPE_TEXTURE_2D_ARRAY ? depth : 1;
+   templ.format = format;
+   templ.usage = PIPE_USAGE_DEFAULT;
+   templ.bind = bind;
+
+   return screen->resource_create(screen, &templ);
+}
+
+/* Every source texel records its coordinates: r = x, g = z * height + y. */
+static void
+wide_blit_fill_src(struct pipe_context *ctx, struct pipe_resource *src,
+                   unsigned depth)
+{
+   for (unsigned z = 0; z < depth; z++) {
+      struct pipe_transfer *transfer;
+      uint8_t *map = pipe_texture_map(ctx, src, 0, z, PIPE_MAP_WRITE, 0, 0,
+                                      WIDE_BLIT_WIDTH, WIDE_BLIT_HEIGHT,
+                                      &transfer);
+
+      for (unsigned y = 0; y < WIDE_BLIT_HEIGHT; y++) {
+         uint32_t *row = (uint32_t *)(map + y * transfer->stride);
+
+         for (unsigned x = 0; x < WIDE_BLIT_WIDTH; x++) {
+            row[x * 2 + 0] = x;
+            row[x * 2 + 1] = z * WIDE_BLIT_HEIGHT + y;
+         }
+      }
+      pipe_texture_unmap(ctx, transfer);
+   }
+}
+
+static void
+wide_blit_run(struct pipe_context *ctx, struct pipe_resource *src,
+              struct pipe_resource *dst, unsigned src_z, unsigned dst_z,
+              unsigned depth, bool flip_y)
+{
+   struct pipe_blit_info blit;
+
+   memset(&blit, 0, sizeof(blit));
+   blit.src.resource = src;
+   blit.src.format = src->format;
+   blit.src.box.z = src_z;
+   blit.src.box.width = WIDE_BLIT_WIDTH;
+   if (flip_y) {
+      blit.src.box.y = WIDE_BLIT_HEIGHT;
+      blit.src.box.height = -WIDE_BLIT_HEIGHT;
+   } else {
+      blit.src.box.height = WIDE_BLIT_HEIGHT;
+   }
+   blit.src.box.depth = depth;
+   blit.dst.resource = dst;
+   blit.dst.format = dst->format;
+   blit.dst.box.z = dst_z;
+   blit.dst.box.width = WIDE_BLIT_WIDTH;
+   blit.dst.box.height = WIDE_BLIT_HEIGHT;
+   blit.dst.box.depth = depth;
+   blit.mask = PIPE_MASK_RGBA;
+   blit.filter = PIPE_TEX_FILTER_NEAREST;
+   ctx->blit(ctx, &blit);
+}
+
+/* Sampling RG returns (r, g, 0, 1). */
+static unsigned
+wide_blit_probe_layer(struct pipe_context *ctx, struct pipe_resource *dst,
+                      unsigned layer, unsigned expect_g_base, bool flip_y,
+                      const char *name)
+{
+   struct pipe_transfer *transfer;
+   unsigned num_errors = 0;
+   unsigned first_x = 0, first_y = 0;
+   const uint8_t *map = pipe_texture_map(ctx, dst, 0, layer, PIPE_MAP_READ,
+                                         0, 0, WIDE_BLIT_WIDTH,
+                                         WIDE_BLIT_HEIGHT, &transfer);
+
+   for (unsigned y = 0; y < WIDE_BLIT_HEIGHT; y++) {
+      const uint32_t *row = (const uint32_t *)(map + y * transfer->stride);
+      unsigned expect_g =
+         expect_g_base + (flip_y ? WIDE_BLIT_HEIGHT - 1 - y : y);
+
+      for (unsigned x = 0; x < WIDE_BLIT_WIDTH; x++) {
+         if (row[x * 4 + 0] != x || row[x * 4 + 1] != expect_g ||
+             row[x * 4 + 2] != 0 || row[x * 4 + 3] != 1) {
+            if (!num_errors) {
+               first_x = x;
+               first_y = y;
+            }
+            num_errors++;
+         }
+      }
+   }
+
+   if (num_errors) {
+      const uint32_t *row =
+         (const uint32_t *)(map + first_y * transfer->stride);
+      unsigned expect_g = expect_g_base +
+         (flip_y ? WIDE_BLIT_HEIGHT - 1 - first_y : first_y);
+
+      printf("%s: %u wrong texels, first at (%u,%u): "
+             "expected (%u, %u, 0, 1), got (%u, %u, %u, %u)\n",
+             name, num_errors, first_x, first_y, first_x, expect_g,
+             row[first_x * 4], row[first_x * 4 + 1],
+             row[first_x * 4 + 2], row[first_x * 4 + 3]);
+   }
+   pipe_texture_unmap(ctx, transfer);
+   return num_errors;
+}
+
+static void
+test_unscaled_blit_precision(struct pipe_context *ctx)
+{
+   struct pipe_screen *screen = ctx->screen;
+   struct pipe_resource *src, *dst, *src_arr, *dst_arr;
+   unsigned num_errors = 0;
+
+   if (screen->caps.max_texture_2d_size < WIDE_BLIT_WIDTH ||
+       !screen->is_format_supported(screen, PIPE_FORMAT_R32G32_UINT,
+                                    PIPE_TEXTURE_2D, 0, 0,
+                                    PIPE_BIND_SAMPLER_VIEW) ||
+       !screen->is_format_supported(screen, PIPE_FORMAT_R32G32B32A32_UINT,
+                                    PIPE_TEXTURE_2D, 0, 0,
+                                    PIPE_BIND_RENDER_TARGET)) {
+      util_report_result(SKIP);
+      return;
+   }
+
+   src = wide_blit_create_tex(screen, PIPE_TEXTURE_2D,
+                              PIPE_FORMAT_R32G32_UINT, 1,
+                              PIPE_BIND_SAMPLER_VIEW);
+   dst = wide_blit_create_tex(screen, PIPE_TEXTURE_2D,
+                              PIPE_FORMAT_R32G32B32A32_UINT, 1,
+                              PIPE_BIND_RENDER_TARGET |
+                              PIPE_BIND_SAMPLER_VIEW);
+   src_arr = wide_blit_create_tex(screen, PIPE_TEXTURE_2D_ARRAY,
+                                  PIPE_FORMAT_R32G32_UINT, WIDE_BLIT_DEPTH,
+                                  PIPE_BIND_SAMPLER_VIEW);
+   dst_arr = wide_blit_create_tex(screen, PIPE_TEXTURE_2D_ARRAY,
+                                  PIPE_FORMAT_R32G32B32A32_UINT,
+                                  WIDE_BLIT_DEPTH,
+                                  PIPE_BIND_RENDER_TARGET |
+                                  PIPE_BIND_SAMPLER_VIEW);
+
+   wide_blit_fill_src(ctx, src, 1);
+   wide_blit_fill_src(ctx, src_arr, WIDE_BLIT_DEPTH);
+
+   wide_blit_run(ctx, src, dst, 0, 0, 1, false);
+   num_errors += wide_blit_probe_layer(ctx, dst, 0, 0, false, "unflipped");
+
+   wide_blit_run(ctx, src, dst, 0, 0, 1, true);
+   num_errors += wide_blit_probe_layer(ctx, dst, 0, 0, true, "flipped");
+
+   /* A single layer of an array texture, into a 2D destination. */
+   wide_blit_run(ctx, src_arr, dst, 1, 0, 1, false);
+   num_errors += wide_blit_probe_layer(ctx, dst, 0, WIDE_BLIT_HEIGHT, false,
+                                       "array layer");
+
+   /* All layers at once. */
+   wide_blit_run(ctx, src_arr, dst_arr, 0, 0, WIDE_BLIT_DEPTH, false);
+   for (unsigned z = 0; z < WIDE_BLIT_DEPTH; z++) {
+      num_errors += wide_blit_probe_layer(ctx, dst_arr, z,
+                                          z * WIDE_BLIT_HEIGHT, false,
+                                          "array multi-layer");
+   }
+
+   /* 3D, where the drivers support it. */
+   if (screen->is_format_supported(screen, PIPE_FORMAT_R32G32_UINT,
+                                   PIPE_TEXTURE_3D, 0, 0,
+                                   PIPE_BIND_SAMPLER_VIEW) &&
+       screen->is_format_supported(screen, PIPE_FORMAT_R32G32B32A32_UINT,
+                                   PIPE_TEXTURE_3D, 0, 0,
+                                   PIPE_BIND_RENDER_TARGET)) {
+      struct pipe_resource *src_3d, *dst_3d;
+
+      src_3d = wide_blit_create_tex(screen, PIPE_TEXTURE_3D,
+                                    PIPE_FORMAT_R32G32_UINT, WIDE_BLIT_DEPTH,
+                                    PIPE_BIND_SAMPLER_VIEW);
+      dst_3d = wide_blit_create_tex(screen, PIPE_TEXTURE_3D,
+                                    PIPE_FORMAT_R32G32B32A32_UINT,
+                                    WIDE_BLIT_DEPTH,
+                                    PIPE_BIND_RENDER_TARGET |
+                                    PIPE_BIND_SAMPLER_VIEW);
+
+      wide_blit_fill_src(ctx, src_3d, WIDE_BLIT_DEPTH);
+      wide_blit_run(ctx, src_3d, dst_3d, 0, 0, WIDE_BLIT_DEPTH, false);
+      for (unsigned z = 0; z < WIDE_BLIT_DEPTH; z++) {
+         num_errors += wide_blit_probe_layer(ctx, dst_3d, z,
+                                             z * WIDE_BLIT_HEIGHT, false,
+                                             "3D");
+      }
+
+      pipe_resource_reference(&src_3d, NULL);
+      pipe_resource_reference(&dst_3d, NULL);
+   }
+
+   pipe_resource_reference(&src, NULL);
+   pipe_resource_reference(&dst, NULL);
+   pipe_resource_reference(&src_arr, NULL);
+   pipe_resource_reference(&dst_arr, NULL);
+   util_report_result(num_errors == 0);
+}
+
+/**
  * Run all tests. This should be run with a clean context after
  * context_create.
  */
@@ -1102,6 +1337,7 @@ util_run_tests(struct pipe_screen *screen)
    tgsi_vs_window_space_position(ctx);
    null_sampler_view(ctx, TGSI_TEXTURE_2D);
    null_sampler_view(ctx, TGSI_TEXTURE_BUFFER);
+   test_unscaled_blit_precision(ctx);
    util_test_constant_buffer(ctx, NULL);
    test_sync_file_fences(ctx);
 
