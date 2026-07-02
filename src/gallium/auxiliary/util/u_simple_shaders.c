@@ -36,6 +36,7 @@
 
 
 #include "pipe/p_context.h"
+#include "pipe/p_screen.h"
 #include "pipe/p_shader_tokens.h"
 #include "pipe/p_state.h"
 #include "util/u_simple_shaders.h"
@@ -199,14 +200,29 @@ void *util_make_layered_clear_geometry_shader(struct pipe_context *pipe)
    return pipe->create_gs_state(pipe, &state);
 }
 
+static enum tgsi_interpolate_mode
+blitter_texcoord_interpolate(bool use_persp, bool use_txf_fragcoord)
+{
+   return use_txf_fragcoord ? TGSI_INTERPOLATE_CONSTANT :
+                              (use_persp ? TGSI_INTERPOLATE_PERSPECTIVE :
+                                           TGSI_INTERPOLATE_LINEAR);
+}
+
 static void
 ureg_load_tex(struct ureg_program *ureg, struct ureg_dst out,
               struct ureg_src coord, struct ureg_src sampler,
               enum tgsi_texture_type tex_target,
-              bool use_txf)
+              bool use_txf, bool use_txf_fragcoord,
+              bool fragcoord_is_sysval)
 {
    if (use_txf) {
       struct ureg_dst temp = ureg_DECL_temporary(ureg);
+      unsigned wrmask = tex_target == TGSI_TEXTURE_1D ||
+                        tex_target == TGSI_TEXTURE_1D_ARRAY ?
+                           TGSI_WRITEMASK_X :
+                        tex_target == TGSI_TEXTURE_3D ?
+                           TGSI_WRITEMASK_XYZ :
+                           TGSI_WRITEMASK_XY;
 
       /* Nearest filtering floors and then converts to integer, and then
        * applies clamp to edge as clamp(coord, 0, dim - 1).
@@ -215,12 +231,67 @@ ureg_load_tex(struct ureg_program *ureg, struct ureg_dst out,
        * with f2i will get optimized out in NIR where f2i has round-to-zero
        * behaviour already.
        */
-      unsigned wrmask = tex_target == TGSI_TEXTURE_1D ||
-                        tex_target == TGSI_TEXTURE_1D_ARRAY ? TGSI_WRITEMASK_X :
-                        tex_target == TGSI_TEXTURE_3D ? TGSI_WRITEMASK_XYZ :
-                                                        TGSI_WRITEMASK_XY;
+      if (use_txf_fragcoord) {
+         struct ureg_src fragcoord = fragcoord_is_sysval ?
+            ureg_DECL_system_value(ureg, TGSI_SEMANTIC_POSITION, 0) :
+            ureg_DECL_fs_input(ureg, TGSI_SEMANTIC_POSITION, 0,
+                               TGSI_INTERPOLATE_LINEAR);
+         struct ureg_dst scale = ureg_DECL_temporary(ureg);
+         unsigned xy_mask = wrmask & TGSI_WRITEMASK_XY;
+         unsigned layer_mask = 0;
 
-      ureg_MOV(ureg, temp, coord);
+         assert(tex_target == TGSI_TEXTURE_1D ||
+                tex_target == TGSI_TEXTURE_2D ||
+                tex_target == TGSI_TEXTURE_RECT ||
+                tex_target == TGSI_TEXTURE_1D_ARRAY ||
+                tex_target == TGSI_TEXTURE_2D_ARRAY ||
+                tex_target == TGSI_TEXTURE_3D);
+
+         /* src = floor(pos) * scale + offset'
+          *
+          * floor() makes this independent of the driver's fragment position
+          * convention: it yields the integer pixel index whether pixel
+          * centers are at integers or half-integers. The caller biases the
+          * offset by 0.5 * scale to address the source pixel center.
+          *
+          * The flat attribute carries
+          * (see blitter_draw_tex):
+          *   x = scale_x (TXF blits are unscaled, so scale is exactly +-1)
+          *   y = scale_y * (layer + 0.25): the sign is scale_y, the
+          *       truncated magnitude is the layer (or 3D slice)
+          *   zw = the biased offsets
+          */
+         ureg_MOV(ureg, ureg_writemask(scale, TGSI_WRITEMASK_X),
+                  ureg_scalar(coord, TGSI_SWIZZLE_X));
+         ureg_SSG(ureg, ureg_writemask(scale, TGSI_WRITEMASK_Y),
+                  ureg_scalar(coord, TGSI_SWIZZLE_Y));
+
+         ureg_FLR(ureg, ureg_writemask(temp, xy_mask), fragcoord);
+         ureg_MAD(ureg, ureg_writemask(temp, xy_mask), ureg_src(temp),
+                  ureg_src(scale),
+                  ureg_swizzle(coord, TGSI_SWIZZLE_Z, TGSI_SWIZZLE_W,
+                               TGSI_SWIZZLE_Z, TGSI_SWIZZLE_W));
+
+         if (tex_target == TGSI_TEXTURE_1D_ARRAY)
+            layer_mask = TGSI_WRITEMASK_Y;
+         else if (tex_target == TGSI_TEXTURE_2D_ARRAY ||
+                  tex_target == TGSI_TEXTURE_3D)
+            layer_mask = TGSI_WRITEMASK_Z;
+
+         if (layer_mask) {
+            ureg_MOV(ureg, ureg_writemask(temp, layer_mask),
+                     ureg_abs(ureg_scalar(coord, TGSI_SWIZZLE_Y)));
+         }
+
+         /* Zero the unused channels: TXF reads .w as the LOD. */
+         ureg_MOV(ureg, ureg_writemask(temp,
+                  TGSI_WRITEMASK_XYZW & ~(wrmask | layer_mask)),
+                  ureg_imm1f(ureg, 0));
+         ureg_release_temporary(ureg, scale);
+      } else {
+         ureg_MOV(ureg, temp, coord);
+      }
+
       ureg_TRUNC(ureg, ureg_writemask(temp, wrmask), ureg_src(temp));
       ureg_F2I(ureg, temp, ureg_src(temp));
 
@@ -245,6 +316,7 @@ util_make_fragment_tex_shader(struct pipe_context *pipe,
                               enum tgsi_return_type stype,
                               enum tgsi_return_type dtype,
                               bool use_txf,
+                              bool use_txf_fragcoord,
                               bool use_persp)
 {
    struct ureg_program *ureg;
@@ -263,12 +335,11 @@ util_make_fragment_tex_shader(struct pipe_context *pipe,
 
    ureg_DECL_sampler_view(ureg, 0, tex_target, stype, stype, stype, stype);
 
-   tex = ureg_DECL_fs_input( ureg, 
-                             TGSI_SEMANTIC_GENERIC, 0,
-                             use_persp ? TGSI_INTERPOLATE_PERSPECTIVE :
-                                         TGSI_INTERPOLATE_LINEAR );
+   tex = ureg_DECL_fs_input(ureg, TGSI_SEMANTIC_GENERIC, 0,
+                            blitter_texcoord_interpolate(use_persp,
+                                                         use_txf_fragcoord));
 
-   out = ureg_DECL_output( ureg, 
+   out = ureg_DECL_output( ureg,
                            TGSI_SEMANTIC_COLOR,
                            0 );
 
@@ -279,8 +350,9 @@ util_make_fragment_tex_shader(struct pipe_context *pipe,
                ureg_writemask(temp, TGSI_WRITEMASK_XYZW),
                tex_target, tex, sampler);
    else
-      ureg_load_tex(ureg, ureg_writemask(temp, TGSI_WRITEMASK_XYZW), tex, sampler,
-                    tex_target, use_txf);
+      ureg_load_tex(ureg, ureg_writemask(temp, TGSI_WRITEMASK_XYZW), tex,
+                    sampler, tex_target, use_txf, use_txf_fragcoord,
+                    pipe->screen->caps.fs_position_is_sysval);
 
    if (stype != dtype) {
       if (stype == TGSI_RETURN_TYPE_SINT) {
@@ -309,7 +381,7 @@ util_make_fragment_tex_shader(struct pipe_context *pipe,
 void *
 util_make_fs_blit_zs(struct pipe_context *pipe, unsigned zs_mask,
                      enum tgsi_texture_type tex_target,
-                     bool use_txf, bool use_persp)
+                     bool use_txf, bool use_txf_fragcoord, bool use_persp)
 {
    struct ureg_program *ureg;
    struct ureg_src depth_sampler, stencil_sampler, coord;
@@ -320,8 +392,8 @@ util_make_fs_blit_zs(struct pipe_context *pipe, unsigned zs_mask,
       return NULL;
 
    coord = ureg_DECL_fs_input(ureg, TGSI_SEMANTIC_GENERIC, 0,
-                              use_persp ? TGSI_INTERPOLATE_PERSPECTIVE :
-                                          TGSI_INTERPOLATE_LINEAR );
+                              blitter_texcoord_interpolate(use_persp,
+                                                           use_txf_fragcoord));
    tmp = ureg_DECL_temporary(ureg);
 
    if (zs_mask & PIPE_MASK_Z) {
@@ -333,7 +405,8 @@ util_make_fs_blit_zs(struct pipe_context *pipe, unsigned zs_mask,
                              TGSI_RETURN_TYPE_FLOAT);
 
       ureg_load_tex(ureg, ureg_writemask(tmp, TGSI_WRITEMASK_X), coord,
-                    depth_sampler, tex_target, use_txf);
+                    depth_sampler, tex_target, use_txf, use_txf_fragcoord,
+                    pipe->screen->caps.fs_position_is_sysval);
 
       depth = ureg_DECL_output(ureg, TGSI_SEMANTIC_POSITION, 0);
       ureg_MOV(ureg, ureg_writemask(depth, TGSI_WRITEMASK_Z),
@@ -349,7 +422,8 @@ util_make_fs_blit_zs(struct pipe_context *pipe, unsigned zs_mask,
                              TGSI_RETURN_TYPE_UINT);
 
       ureg_load_tex(ureg, ureg_writemask(tmp, TGSI_WRITEMASK_X), coord,
-                    stencil_sampler, tex_target, use_txf);
+                    stencil_sampler, tex_target, use_txf, use_txf_fragcoord,
+                    pipe->screen->caps.fs_position_is_sysval);
 
       stencil = ureg_DECL_output(ureg, TGSI_SEMANTIC_STENCIL, 0);
       ureg_MOV(ureg, ureg_writemask(stencil, TGSI_WRITEMASK_Y),
@@ -1025,7 +1099,8 @@ util_make_fs_pack_color_zs(struct pipe_context *pipe,
 
       depth = ureg_DECL_temporary(ureg);
       depth_x = ureg_writemask(depth, TGSI_WRITEMASK_X);
-      ureg_load_tex(ureg, depth_x, coord, depth_sampler, tex_target, true);
+      ureg_load_tex(ureg, depth_x, coord, depth_sampler, tex_target,
+                    true, false, false);
 
       /* Pack to Z24. */
       if (is_z24) {
@@ -1054,8 +1129,8 @@ util_make_fs_pack_color_zs(struct pipe_context *pipe,
                                 TGSI_RETURN_TYPE_UINT);
 
          stencil = ureg_writemask(ureg_DECL_temporary(ureg), TGSI_WRITEMASK_X);
-         ureg_load_tex(ureg, stencil, coord, stencil_sampler, tex_target,
-                       true);
+         ureg_load_tex(ureg, stencil, coord, stencil_sampler,
+                       tex_target, true, false, false);
 
          /* Pack stencil into depth. */
          if (is_z24) {
@@ -1085,7 +1160,8 @@ util_make_fs_pack_color_zs(struct pipe_context *pipe,
                              TGSI_RETURN_TYPE_UINT);
 
       color = ureg_DECL_temporary(ureg);
-      ureg_load_tex(ureg, color, coord, color_sampler, tex_target, true);
+      ureg_load_tex(ureg, color, coord, color_sampler, tex_target,
+                    true, false, false);
 
       depth = ureg_writemask(ureg_DECL_temporary(ureg), TGSI_WRITEMASK_X);
       stencil = ureg_writemask(ureg_DECL_temporary(ureg), TGSI_WRITEMASK_X);

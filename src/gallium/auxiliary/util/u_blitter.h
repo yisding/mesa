@@ -100,6 +100,16 @@ struct blitter_context
    bool use_index_buffer;
    bool use_single_triangle;
 
+   /* Compute TXF blit coordinates from the fragment position instead of
+    * interpolating a coordinate varying. For hardware whose varying
+    * interpolation is too imprecise to address texels exactly in wide
+    * unscaled blits, but whose fragment position is exact. The generated
+    * shaders declare POSITION per pipe_caps.fs_position_is_sysval.
+    *
+    * Set this before the first blitter operation or shader-cache warmup.
+    */
+   bool use_txf_fragcoord;
+
    /* Private members, really. */
    struct pipe_context *pipe; /**< pipe context */
 
