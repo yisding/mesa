@@ -1204,6 +1204,15 @@ panfrost_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    assert(ctx->blitter);
 
+   /* Use the exact gl_FragCoord path for TXF blit coordinates: the varying
+    * unit's perspective reciprocal has only ~2^-10 relative precision,
+    * which shifts wide unscaled blits by whole texels. gl_FragCoord comes
+    * from the exact integer pixel index on Bifrost+; on Midgard the
+    * position input is itself a varying, so it is not known to be exact
+    * there. Keep this in sync with Panfrost transfer-mode enablement.
+    */
+   ctx->blitter->use_txf_fragcoord = dev->arch >= 6;
+
    /* Prepare for render! */
 
    /* By default mask everything on */
