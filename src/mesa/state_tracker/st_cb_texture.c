@@ -2441,9 +2441,11 @@ st_TexImage(struct gl_context * ctx, GLuint dims,
       return;
    }
 
-   st_TexSubImage(ctx, dims, texImage, 0, 0, 0,
-                  texImage->Width, texImage->Height, texImage->Depth,
-                  format, type, pixels, unpack);
+   if (pixels || unpack->BufferObj) {
+      st_TexSubImage(ctx, dims, texImage, 0, 0, 0,
+                     texImage->Width, texImage->Height, texImage->Depth,
+                     format, type, pixels, unpack);
+   }
 }
 
 static bool
